@@ -16,7 +16,7 @@ class Config:
     API_HASH = os.getenv("API_HASH", "")
     DB_NAME = os.getenv("DB_NAME", "")
     DB_URL = os.getenv("DB_URL", "")
-    CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", ""))
+    CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "300"))
     MAX_CHAPTERS_PER_CHECK = int(os.getenv("MAX_CHAPTERS", "5"))
     DOWNLOAD_DIR = "downloads"
     STATE_FILE = "bot_state.json"
@@ -32,7 +32,7 @@ class Config:
     TG_BOT_WORKERS = int(os.getenv("TG_BOT_WORKERS", "4"))
 
     PICS = [
-        "https://ibb.co/VYSPzSDH","https://ibb.co/rGTqCwBV","https://ibb.co/r2QZ0T0q","https://ibb.co/67kGFzC5","https://ibb.co/gZh6qysN","https://ibb.co/0ysjvb0t","https://ibb.co/7dGbyPvk"
+        "https://i.ibb.co/m762LdR/file-926.jpg","https://i.ibb.co/PGwRbpg3/file-927.jpg","https://i.ibb.co/7xWPwj6s/file-942.jpg","https://i.ibb.co/Fk4QCRcd/file-1660.jpg","https://i.ibb.co/5X0jTM9N/file-1661.jpg","https://i.ibb.co/9mSwLDCC/file-1683.jpg","https://i.ibb.co/HL3msJ74/file-1684.jpg"
     ]
 
     DEFAULT_FILENAME_FORMAT = "{manga_name} [Ch-{chapter}]"
