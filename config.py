@@ -10,12 +10,12 @@
 import os
 
 class Config:
-    BOT_TOKEN = os.getenv("BOT_TOKEN", "9274582274:AAG1-QqzK6x8rMZ3SQSmzTcqQpPOgbGXg7k")
-    USER_ID = int(os.getenv("USER_ID", "6426143861"))
-    API_ID = int(os.getenv("API_ID", "28864343"))
-    API_HASH = os.getenv("API_HASH", "50f2a1b19f0fd9d50da2241c7c0cda40")
+    BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+    USER_ID = int(os.getenv("USER_ID", ""))
+    API_ID = int(os.getenv("API_ID", ""))
+    API_HASH = os.getenv("API_HASH", "")
     DB_NAME = os.getenv("DB_NAME", "cluster0")
-    DB_URL = os.getenv("DB_URL", "mongodb+srv://newsudo:786780@cluster0.pbiae8a.mongodb.net/?appName=Cluster0")
+    DB_URL = os.getenv("DB_URL", "")
     CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "300"))
     MAX_CHAPTERS_PER_CHECK = int(os.getenv("MAX_CHAPTERS", "5"))
     DOWNLOAD_DIR = "downloads"
