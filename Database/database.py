@@ -3,6 +3,7 @@
 # Telegram Channel @CantarellaBots
 #Supoort group @rexbotschat
 
+import asyncio
 import motor.motor_asyncio
 import logging
 from datetime import datetime, date, timedelta
@@ -14,7 +15,19 @@ logging.basicConfig(level=logging.INFO)
 
 class Master:
     def __init__(self, DB_URL, DB_NAME):
-        self.dbclient = motor.motor_asyncio.AsyncIOMotorClient(DB_URL)
+        # Small pool: free MongoDB (M0) clusters allow few connections.
+        self.dbclient = motor.motor_asyncio.AsyncIOMotorClient(
+            DB_URL,
+            maxPoolSize=5,
+            minPoolSize=0,
+            maxIdleTimeMS=60000,
+            serverSelectionTimeoutMS=15000,
+        )
+        self._cache = {}
+        self._bind(DB_NAME)
+
+    def _bind(self, DB_NAME):
+        self.db_name = DB_NAME
         self.database = self.dbclient[DB_NAME]
 
         self.user_data = self.database['users']
@@ -34,7 +47,39 @@ class Master:
         self.interval_time = self.database['interval_time']
         self.manga_cache = self.database['manga_cache']
         self.col = self.user_data
-        
+
+    async def fix_db_case(self):
+        """
+        Atlas refuses to create 'cluster0' if 'Cluster0' exists (error 13297).
+        If a database with the same name but different letter case exists,
+        switch to the existing spelling.
+        """
+        try:
+            names = await self.dbclient.list_database_names()
+        except Exception as e:
+            logging.warning(f"Could not list databases (skipping case check): {e}")
+            return
+        if self.db_name in names:
+            return
+        for n in names:
+            if n.lower() == self.db_name.lower():
+                logging.warning(f"DB name case mismatch: using existing '{n}' instead of '{self.db_name}'")
+                self._bind(n)
+                self._cache.clear()
+                return
+
+    async def get_uploaded_ids(self, chapter_ids) -> set:
+        """One query for many chapter ids (instead of one query per chapter)."""
+        ids = list(chapter_ids)
+        if not ids:
+            return set()
+        try:
+            cursor = self.manga_chapters.find({"_id": {"$in": ids}}, {"_id": 1})
+            return {d["_id"] for d in await cursor.to_list(length=len(ids))}
+        except Exception as e:
+            logging.error(f"Error batch-checking chapters: {e}")
+            return set()
+
         self.ADMINS = []
 
     def new_user(self, id, username=None):
@@ -87,9 +132,6 @@ class Master:
             if user:
                 ban_status = user.get("ban_status", {})
                 return ban_status.get("is_banned", False)
-            return False
-        except Exception as e:
-            logging.error(f"Error checking if user {user_id} is banned: {e}")
             return False
         except Exception as e:
             logging.error(f"Error checking if user {user_id} is banned: {e}")
@@ -758,6 +800,54 @@ class Master:
             logging.error(f"Error clearing auc: {e}")
             return False
 
+
+
+# ---------------------------------------------------------------------------
+# Tiny TTL cache for settings that are read on every cycle (cuts DB round trips).
+# Any set_/add_/remove_/delete_/clear_ call wipes the cache so changes apply at once.
+# ---------------------------------------------------------------------------
+import functools
+import time as _time
+
+_CACHED_READS = {
+    "get_config", "get_monitoring_status", "get_default_channel", "get_format",
+    "get_thumbnail", "get_watermark", "get_check_interval", "get_auto_update_channels",
+    "get_caption",
+}
+_NO_INVALIDATE = {"set_upload_state", "clear_upload_state", "cache_manga_search"}
+
+
+def _wrap_cached(fn):
+    @functools.wraps(fn)
+    async def wrapper(self, *args, **kwargs):
+        key = (fn.__name__, args, tuple(sorted(kwargs.items())))
+        hit = self._cache.get(key)
+        ttl = getattr(Config, "DB_CACHE_TTL", 30)
+        if hit and _time.monotonic() - hit[0] < ttl:
+            return hit[1]
+        value = await fn(self, *args, **kwargs)
+        self._cache[key] = (_time.monotonic(), value)
+        return value
+    return wrapper
+
+
+def _wrap_invalidate(fn):
+    @functools.wraps(fn)
+    async def wrapper(self, *args, **kwargs):
+        try:
+            return await fn(self, *args, **kwargs)
+        finally:
+            self._cache.clear()
+    return wrapper
+
+
+for _name, _fn in list(vars(Master).items()):
+    if not callable(_fn) or _name.startswith("_") or not asyncio.iscoroutinefunction(_fn):
+        continue
+    if _name in _CACHED_READS:
+        setattr(Master, _name, _wrap_cached(_fn))
+    elif _name.startswith(("set_", "add_", "remove_", "delete_", "clear_")) and _name not in _NO_INVALIDATE:
+        setattr(Master, _name, _wrap_invalidate(_fn))
 
 Seishiro = Master(Config.DB_URL, Config.DB_NAME)
 
