@@ -13,8 +13,8 @@ from datetime import datetime, timedelta
 from typing import List, Dict, Optional
 from PIL import Image, ImageDraw, ImageFont, ImageColor
 import zipfile
-import zipfile
 import re
+import shutil
 import pypdf # Added for PDF password protection
 
 logger = logging.getLogger(__name__)
@@ -25,9 +25,14 @@ class Downloader:
 
     async def __aenter__(self):
         timeout = aiohttp.ClientTimeout(total=120, connect=30)
+        conc = max(1, int(getattr(self.Config, "DL_CONCURRENCY", 4)))
         self.session = aiohttp.ClientSession(
-            headers={'User-Agent': 'Mozilla/5.0', 'Referer': 'https://mangadex.org/'},
-            timeout=timeout
+            headers={
+                'User-Agent': getattr(self.Config, "USER_AGENT", "AutoMangaBot/2.0"),
+                'Referer': 'https://mangadex.org/',
+            },
+            timeout=timeout,
+            connector=aiohttp.TCPConnector(limit=conc + 2),
         )
         return self
 
@@ -48,7 +53,7 @@ class Downloader:
 
                     size = 0
                     async with aiofiles.open(output_path, 'wb') as f:
-                        async for chunk in response.content.iter_chunked(8192):
+                        async for chunk in response.content.iter_chunked(65536):
                             size += len(chunk)
                             if size > self.Config.MAX_IMAGE_SIZE:
                                 logger.error(f"Image too large: {size} bytes")
@@ -63,29 +68,31 @@ class Downloader:
 
     async def download_images(self, urls: List[str], output_dir: Path, progress_callback=None, headers: dict = None) -> bool:
         output_dir.mkdir(parents=True, exist_ok=True)
-        batch_size = 10
+        total = len(urls)
+        sem = asyncio.Semaphore(max(1, int(getattr(self.Config, "DL_CONCURRENCY", 4))))
         successful = 0
 
-        for i in range(0, len(urls), batch_size):
-            tasks = []
-            for j, url in enumerate(urls[i:i + batch_size], i + 1):
-                output_path = output_dir / f"{j:03d}.jpg"
-                tasks.append(self.download_image(url, output_path, headers=headers))
+        async def worker(idx: int, url: str) -> bool:
+            async with sem:
+                ok = await self.download_image(url, output_dir / f"{idx:03d}.jpg", headers=headers)
+            return ok
 
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            successful += sum(1 for r in results if r is True)
-            
+        tasks = [asyncio.create_task(worker(i, u)) for i, u in enumerate(urls, 1)]
+        for done in asyncio.as_completed(tasks):
+            try:
+                if await done:
+                    successful += 1
+            except Exception:
+                pass
             if progress_callback:
                 try:
-                    await progress_callback(successful, len(urls))
+                    await progress_callback(successful, total)
                 except Exception:
                     pass
-                    
-            gc.collect()
-            await asyncio.sleep(0.5)
 
-        success_rate = successful / len(urls)
-        logger.info(f"Downloaded {successful}/{len(urls)} images ({success_rate:.1%})")
+        success_rate = successful / total if total else 0
+        logger.info(f"Downloaded {successful}/{total} images ({success_rate:.1%})")
+        gc.collect()
         return success_rate >= 0.8
 
     def create_pdf(self, chapter_dir: Path, manga_title: str, chapter_num: str, chapter_title: str) -> Optional[Path]:
@@ -262,12 +269,58 @@ class Downloader:
             logger.error(f"Password protection failed: {e}")
             return False
 
+    def _prepare_pages(self, paths: List[Path], tmp_dir: Path, watermark: dict = None) -> List[Path]:
+        """
+        Make every page small and PDF-safe, ONE image at a time (low RAM).
+        Pages that are already RGB JPEG within the size limit are used as-is (no re-encode).
+        """
+        max_dim = int(getattr(self.Config, "PDF_MAX_DIM", 1600))
+        jpeg_q = int(getattr(self.Config, "PDF_JPEG_QUALITY", 80))
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        prepared: List[Path] = []
+
+        for i, path in enumerate(paths):
+            try:
+                with Image.open(path) as img:
+                    needs_work = (
+                        img.format != "JPEG"
+                        or img.mode != "RGB"
+                        or img.width > max_dim
+                        or img.height > max_dim
+                        or bool(watermark)
+                    )
+                    if not needs_work:
+                        prepared.append(path)
+                        continue
+
+                    if img.format == "JPEG":
+                        img.draft("RGB", (max_dim, max_dim))  # decode at reduced size = faster + less RAM
+                    img.load()
+                    work = img
+                    if work.width > max_dim or work.height > max_dim:
+                        ratio = min(max_dim / work.width, max_dim / work.height)
+                        work = work.resize((max(1, int(work.width * ratio)), max(1, int(work.height * ratio))), Image.Resampling.BILINEAR)
+                    if work.mode != "RGB":
+                        work = work.convert("RGB")
+                    if watermark:
+                        work = self.apply_watermark(work, watermark)
+                    out = tmp_dir / f"p{i:04d}.jpg"
+                    work.save(out, "JPEG", quality=jpeg_q, optimize=False)
+                    prepared.append(out)
+            except Exception as e:
+                logger.warning(f"Skipping unreadable page {path.name}: {e}")
+            if i % 10 == 9:
+                gc.collect()
+        return prepared
+
     def create_pdf_v2(self, chapter_dir: Path, manga_title: str, chapter_num: str, chapter_title: str, intro: Path = None, outro: Path = None, quality: int = None, watermark: dict = None, password: str = None) -> Optional[Path]:
-         try:
+        opened: List[Image.Image] = []
+        tmp_dir = chapter_dir / "_proc"
+        try:
             clean_title = re.sub(r'\[Ch-.*?\]', '', manga_title, flags=re.IGNORECASE)
             clean_title = re.sub(r'\s*-\s*Chapter\s*\d+', '', clean_title, flags=re.IGNORECASE)
             clean_title = clean_title.strip()
-            
+
             base_name = f"{clean_title} - Ch {chapter_num}"
             if chapter_title:
                 base_name += f" - {chapter_title}"
@@ -283,54 +336,47 @@ class Downloader:
             final_images.extend(img_files)
             if outro and outro.exists(): final_images.append(outro)
 
-            images_to_save = []
-            first_image = None
-            
-            q = quality if quality is not None else 85
-            
-            for i, img_path in enumerate(final_images):
-                img = Image.open(img_path)
-                if img.width > 2000 or img.height > 2000:
-                    ratio = min(2000 / img.width, 2000 / img.height)
-                    new_size = (int(img.width * ratio), int(img.height * ratio))
-                    img = img.resize(new_size, Image.Resampling.LANCZOS)
-                if img.mode != 'RGB':
-                    img = img.convert('RGB')
-                
-                if watermark:
-                    img = self.apply_watermark(img, watermark)
-
-                if i == 0:
-                    first_image = img
-                else:
-                    images_to_save.append(img)
-
-                if i % 20 == 0:
-                    gc.collect()
-
-            if not first_image:
+            pages = self._prepare_pages(final_images, tmp_dir, watermark)
+            if not pages:
                 return None
 
-            first_image.save(
-                pdf_path, "PDF", resolution=72.0, save_all=True,
-                append_images=images_to_save, optimize=True, quality=q
-            )
-            
-            for img in images_to_save: img.close()
-            first_image.close()
+            q = quality if quality is not None else int(getattr(self.Config, "PDF_JPEG_QUALITY", 80))
+
+            # Opened lazily: Pillow decodes each page only while writing it, so RAM stays flat.
+            first = Image.open(pages[0])
+            opened.append(first)
+            rest = []
+            for pth in pages[1:]:
+                im = Image.open(pth)
+                opened.append(im)
+                rest.append(im)
+
+            first.save(pdf_path, "PDF", resolution=72.0, save_all=True, append_images=rest, quality=q)
+
+            for im in opened:
+                try: im.close()
+                except Exception: pass
+            opened.clear()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
             gc.collect()
-            
-            for img in images_to_save: img.close()
-            first_image.close()
-            gc.collect()
-            
+
+            if pdf_path.stat().st_size > self.Config.MAX_PDF_SIZE:
+                logger.error(f"PDF too large: {pdf_path.stat().st_size} bytes")
+                pdf_path.unlink(missing_ok=True)
+                return None
+
             if password:
                 self.apply_password(pdf_path, password)
-            
+
             return pdf_path
-         except Exception as e:
-             logger.error(f"PDF v2 failed: {e}")
-             return None
+        except Exception as e:
+            logger.error(f"PDF v2 failed: {e}")
+            return None
+        finally:
+            for im in opened:
+                try: im.close()
+                except Exception: pass
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     async def download_cover(self, cover_url: str, output_path: Path, headers: dict = None) -> bool:
         if not cover_url:

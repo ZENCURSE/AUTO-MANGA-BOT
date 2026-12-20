@@ -39,6 +39,8 @@ class PyrogramHandler:
                 workdir=".",
                 in_memory=False,
                 no_updates=False,
+                workers=max(1, int(os.getenv("TG_BOT_WORKERS", "2"))),
+                sleep_threshold=60,
                 plugins=self.plugins
             )
             if self.bot_instance:

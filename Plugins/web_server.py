@@ -12,6 +12,7 @@ async def web_server():
 
     app = web.Application()
     app.router.add_get("/", handle)
+    app.router.add_get("/health", handle)
     return app
 
 
