@@ -28,11 +28,11 @@ def _bool(name: str, default: str = "true") -> bool:
 
 class Config:
     # ---- Secrets: NEVER hardcode these. Use env vars / .env ----
-    BOT_TOKEN = _require("9274582274:AAG1-QqzK6x8rMZ3SQSmzTcqQpPOgbGXg7k")
-    API_ID = int(_require("28864343"))
-    API_HASH = _require("50f2a1b19f0fd9d50da2241c7c0cda40")
-    USER_ID = int(_require("6426143861"))
-    DB_URL = _require("mongodb+srv://newsudo:786780@cluster0.pbiae8a.mongodb.net/?appName=Cluster0")
+    BOT_TOKEN = _require("")
+    API_ID = int(_require(""))
+    API_HASH = _require("")
+    USER_ID = int(_require(""))
+    DB_URL = _require("")
 
     # Atlas treats DB names case-insensitively: "Cluster0" and "cluster0" CONFLICT.
     # Use the exact name that already exists in your cluster (the bot also auto-corrects the case).
