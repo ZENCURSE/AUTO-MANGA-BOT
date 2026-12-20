@@ -11,6 +11,7 @@ import asyncio
 import shutil
 import logging
 import gc
+import aiohttp
 from pathlib import Path
 from datetime import datetime
 
@@ -34,7 +35,7 @@ from Database.database import *
 
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(Message)s',
+    format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[logging.StreamHandler(sys.stdout)]
 )
 logger = logging.getLogger(__name__)
@@ -131,7 +132,7 @@ class MangaDexBot:
     async def save_state(self):
         try:
             async with aiofiles.open(self.state_file, 'w') as f:
-                await f.write(json.dumps(self.state, indent=2))
+                await f.write(json.dumps(self.state, separators=(",", ":")))
         except Exception as e:
             logger.error(f"State save failed: {e}")
 
@@ -146,8 +147,12 @@ class MangaDexBot:
 
     async def save_cache(self):
         try:
+            limit = getattr(self.Config, "MAX_CACHE_ENTRIES", 500)
+            if len(self.manga_cache) > limit:
+                # dicts keep insertion order -> drop the oldest entries
+                self.manga_cache = dict(list(self.manga_cache.items())[-limit:])
             async with aiofiles.open(self.cache_file, 'w') as f:
-                await f.write(json.dumps(self.manga_cache, indent=2))
+                await f.write(json.dumps(self.manga_cache, separators=(",", ":")))
         except Exception as e:
             logger.error(f"Cache save failed: {e}")
 
@@ -502,9 +507,6 @@ class MangaDexBot:
         except Exception as e:
             logger.error(f"Processing error: {e}")
             return False
-        except Exception as e:
-            logger.error(f"Processing error: {e}")
-            return False
         finally:
             await self.db_master.clear_upload_state()
             try:
@@ -541,7 +543,12 @@ class MangaDexBot:
                 logger.info("No new chapters found")
                 return
 
-            new_chapters = [ch for ch in chapters if not await self.is_chapter_uploaded(ch['id'])]
+            if self.Config.USE_DATABASE:
+                done = await self.db_master.get_uploaded_ids([ch['id'] for ch in chapters])
+                done.update(self.state["uploaded_chapters"])
+            else:
+                done = set(self.state["uploaded_chapters"])
+            new_chapters = [ch for ch in chapters if ch['id'] not in done]
             logger.info(f"Found {len(new_chapters)} new chapters")
 
             count = 0
@@ -573,7 +580,7 @@ class MangaDexBot:
                     logger.info("Monitoring paused...")
                 
                 interval = await self.db_master.get_check_interval()
-                if not interval: interval = 300
+                if not interval: interval = self.Config.CHECK_INTERVAL
                 
                 await asyncio.sleep(interval)
             except asyncio.CancelledError:
@@ -582,6 +589,24 @@ class MangaDexBot:
             except Exception as e:
                 logger.error(f"Monitoring loop error: {e}")
                 await asyncio.sleep(60)
+
+    async def keep_alive_loop(self):
+        """Pings our own public URL so free hosts (e.g. Render) are less likely to idle the service."""
+        url = self.Config.KEEP_ALIVE_URL
+        if not url:
+            return
+        logger.info(f"Keep-alive enabled -> {url} every {self.Config.KEEP_ALIVE_INTERVAL}s")
+        timeout = aiohttp.ClientTimeout(total=20)
+        while True:
+            try:
+                await asyncio.sleep(self.Config.KEEP_ALIVE_INTERVAL)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.get(url) as r:
+                        await r.read()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.debug(f"Keep-alive ping failed: {e}")
 
     async def run(self):
         logger.info("\n" + "="*60)
@@ -593,6 +618,11 @@ class MangaDexBot:
 
         await self.telegram.initialize()
         
+        try:
+            await self.db_master.fix_db_case()
+        except Exception as e:
+            logger.error(f"DB name check failed: {e}")
+
         try:
             await self.db_master.refresh_admins()
             logger.info(f"Loaded {len(self.db_master.ADMINS)} admins from DB")
@@ -624,8 +654,16 @@ class MangaDexBot:
         except:
             pass
 
-        await self.db_master.set_monitoring_status(False)
-        logger.info("Initial Monitoring Status: PAUSED (as requested)")
+        mode = str(getattr(self.Config, "MONITOR_ON_START", "paused")).lower()
+        if mode == "on":
+            await self.db_master.set_monitoring_status(True)
+            logger.info("Initial Monitoring Status: RUNNING (MONITOR_ON_START=on)")
+        elif mode == "keep":
+            status = await self.db_master.get_monitoring_status()
+            logger.info(f"Monitoring status kept from DB: {'RUNNING' if status else 'PAUSED'}")
+        else:
+            await self.db_master.set_monitoring_status(False)
+            logger.info("Initial Monitoring Status: PAUSED (set MONITOR_ON_START=keep to resume after restarts)")
 
         logger.info(f"Upload Channel: {self.upload_channel_id}")
         logger.info(f"Filename Format: {self.filename_format}")
@@ -633,6 +671,7 @@ class MangaDexBot:
         logger.info("="*60 + "\n")
 
         monitor_task = asyncio.create_task(self.monitor_loop())
+        keepalive_task = asyncio.create_task(self.keep_alive_loop())
         
         try:
             await idle()
@@ -640,6 +679,7 @@ class MangaDexBot:
             logger.info("\nStopped by user")
         finally:
             monitor_task.cancel()
+            keepalive_task.cancel()
             await self.telegram.stop()
             await self.save_state()
             await self.save_cache()
